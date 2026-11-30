@@ -1,0 +1,24 @@
+# Enables 100% OpenTelemetry request tracing across all three AI Gateway SLA tier HTTPRoutes.
+# Works with NginxProxy.spec.telemetry to stream spans to otel-collector -> Elasticsearch & Logstash,
+# ensuring every HTTP 200, 401, and 403 transaction is recorded even across internal NJS/EPP redirects.
+apiVersion: gateway.nginx.org/v1alpha2
+kind: ObservabilityPolicy
+metadata:
+  name: ai-routes-observability
+  namespace: ai-inference
+  labels:
+    app.kubernetes.io/part-of: ngf-ai-lab
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: sandbox-ai-route
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: retail-ai-route
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: enterprise-ai-route
+  tracing:
+    strategy: ratio
+    ratio: 100

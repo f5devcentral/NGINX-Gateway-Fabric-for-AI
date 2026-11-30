@@ -1,0 +1,185 @@
+# NVIDIA Dynamo Graph Deployment for Model 1: Qwen/Qwen2.5-0.5B-Instruct (CPU-Only)
+# Runs 2 worker replicas distributed across Kubernetes worker nodes using quantized GGUF
+# weights via llama.cpp + Dynamo direct-mode worker sidecar, paired with a dedicated
+# NVIDIA Dynamo Endpoint Picker (EPP) for KV-cache prefix & queue-depth scoring.
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: qwen-05b-serving
+  namespace: ai-inference
+  labels:
+    app.kubernetes.io/part-of: ngf-ai-lab
+    ai.ngf.local/model-tier: small-general
+spec:
+  components:
+    # 1. NVIDIA Dynamo Endpoint Picker (EPP) exposing GAIE ext_proc gRPC on port 9002
+    - name: epp
+      type: epp
+      replicas: 1
+      podTemplate:
+        metadata:
+          labels:
+            app: qwen-05b-epp
+            ai.ngf.local/component: dynamo-epp
+        spec:
+          containers:
+            - name: main
+              image: nvcr.io/nvidia/ai-dynamo/dynamo-epp:1.1.0
+              ports:
+                - name: grpc-ext-proc
+                  containerPort: 9002
+                  protocol: TCP
+                - name: metrics
+                  containerPort: 9090
+                  protocol: TCP
+              env:
+                - name: DYN_MODEL_NAME
+                  value: "Qwen/Qwen2.5-0.5B-Instruct"
+                - name: DYN_NAMESPACE
+                  value: "ai-inference"
+                - name: DYN_POOL_NAME
+                  value: "qwen-05b-pool"
+                - name: DYN_GRPC_PORT
+                  value: "9002"
+                - name: DYN_KV_CACHE_WEIGHT
+                  value: "0.7"
+                - name: DYN_QUEUE_DEPTH_WEIGHT
+                  value: "0.3"
+              resources:
+                requests:
+                  cpu: "250m"
+                  memory: "256Mi"
+                limits:
+                  cpu: "1000m"
+                  memory: "512Mi"
+
+    # 2. CPU Inference Workers (2 replicas across worker nodes, zero GPUs required)
+    - name: worker
+      type: worker
+      replicas: 2
+      podTemplate:
+        metadata:
+          labels:
+            app: qwen-05b-worker
+            nvidia.com/dynamo-graph-deployment-name: qwen-05b-serving
+            ai.ngf.local/model: qwen2.5-0.5b
+        spec:
+          affinity:
+            podAntiAffinity:
+              preferredDuringSchedulingIgnoredDuringExecution:
+                - weight: 100
+                  podAffinityTerm:
+                    labelSelector:
+                      matchLabels:
+                        app: qwen-05b-worker
+                    topologyKey: kubernetes.io/hostname
+          initContainers:
+            - name: fetch-gguf-model
+              image: curlimages/curl:8.10.1
+              command:
+                - sh
+                - -c
+                - |
+                  set -e
+                  if [ ! -f /models/qwen2.5-0.5b-instruct-q4_k_m.gguf ]; then
+                    echo "Downloading Qwen2.5-0.5B-Instruct Q4_K_M GGUF (~398 MB)..."
+                    curl -fL --retry 3 -o /models/qwen2.5-0.5b-instruct-q4_k_m.gguf \
+                      https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf
+                  fi
+              volumeMounts:
+                - name: model-cache
+                  mountPath: /models
+          containers:
+            # Dynamo Frontend Sidecar in '--router-mode direct' to honor GAIE / EPP pod selection
+            - name: sidecar-frontend
+              image: nvcr.io/nvidia/ai-dynamo/dynamo-llama-cpp:1.1.0
+              args:
+                - "-m"
+                - "dynamo.frontend"
+                - "--router-mode"
+                - "direct"
+                - "--http-port"
+                - "8000"
+                - "--backend-url"
+                - "http://127.0.0.1:8081"
+              ports:
+                - name: http
+                  containerPort: 8000
+                  protocol: TCP
+              env:
+                - name: POD_NAME
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.name
+                - name: NODE_NAME
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: spec.nodeName
+              resources:
+                requests:
+                  cpu: "200m"
+                  memory: "256Mi"
+                limits:
+                  cpu: "500m"
+                  memory: "512Mi"
+
+            # Fast CPU OpenAI-compatible inference engine (llama.cpp server with KV prefix caching)
+            - name: llama-cpp-cpu
+              image: ghcr.io/ggml-org/llama.cpp:server
+              args:
+                - "-m"
+                - "/models/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+                - "--alias"
+                - "Qwen/Qwen2.5-0.5B-Instruct"
+                - "--host"
+                - "0.0.0.0"
+                - "--port"
+                - "8081"
+                - "--ctx-size"
+                - "4096"
+                - "--parallel"
+                - "4"
+                - "--threads"
+                - "2"
+                - "--cache-reuse"
+                - "64"
+                - "--metrics"
+              volumeMounts:
+                - name: model-cache
+                  mountPath: /models
+              readinessProbe:
+                httpGet:
+                  path: /health
+                  port: 8081
+                initialDelaySeconds: 10
+                periodSeconds: 5
+              resources:
+                requests:
+                  cpu: "1500m"
+                  memory: "1Gi"
+                limits:
+                  cpu: "3000m"
+                  memory: "2Gi"
+          volumes:
+            - name: model-cache
+              emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: qwen-05b-epp
+  namespace: ai-inference
+  labels:
+    app: qwen-05b-epp
+spec:
+  selector:
+    app: qwen-05b-epp
+  ports:
+    - name: grpc-ext-proc
+      port: 9002
+      targetPort: 9002
+      protocol: TCP
+    - name: metrics
+      port: 9090
+      targetPort: 9090
+      protocol: TCP

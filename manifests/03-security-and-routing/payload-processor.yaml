@@ -1,0 +1,71 @@
+# NGINX Gateway Fabric PayloadProcessor policies enforcing bidirectional F5 AI Guardrails
+# inspection (inbound user prompts + outbound LLM completions) across each non-overlapping
+# tier HTTPRoute (zero hostname:port/path TargetConflict).
+apiVersion: gateway.nginx.org/v1alpha1
+kind: PayloadProcessor
+metadata:
+  name: sandbox-f5-guardrails
+  namespace: ai-inference
+  labels:
+    app.kubernetes.io/part-of: ngf-ai-lab
+spec:
+  targetRef:
+    group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: sandbox-ai-route
+  processors:
+    - type: ExtProcess
+      extProcess:
+        backendRef:
+          group: ""
+          kind: Service
+          name: guardrails-api
+          port: 443
+        authTokenRef:
+          name: guardrails-token
+---
+apiVersion: gateway.nginx.org/v1alpha1
+kind: PayloadProcessor
+metadata:
+  name: retail-f5-guardrails
+  namespace: ai-inference
+  labels:
+    app.kubernetes.io/part-of: ngf-ai-lab
+spec:
+  targetRef:
+    group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: retail-ai-route
+  processors:
+    - type: ExtProcess
+      extProcess:
+        backendRef:
+          group: ""
+          kind: Service
+          name: guardrails-api
+          port: 443
+        authTokenRef:
+          name: guardrails-token
+---
+apiVersion: gateway.nginx.org/v1alpha1
+kind: PayloadProcessor
+metadata:
+  name: enterprise-f5-guardrails
+  namespace: ai-inference
+  labels:
+    app.kubernetes.io/part-of: ngf-ai-lab
+spec:
+  targetRef:
+    group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: enterprise-ai-route
+  processors:
+    - type: ExtProcess
+      extProcess:
+        backendRef:
+          group: ""
+          kind: Service
+          name: guardrails-api
+          port: 443
+        authTokenRef:
+          name: guardrails-token

@@ -1,0 +1,21 @@
+# Credentials & Environment Secrets (NEVER commit these)
+.env
+*.jwt
+license.jwt
+*kubeconfig*
+kubeconfig
+
+# Rendered temporary manifests containing secrets or host-specific IPs
+.generated/
+*.rendered.yaml
+
+# Downloaded Helm charts / model caches
+*.tgz
+models/
+
+# Python & OS artifacts
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+Thumbs.db

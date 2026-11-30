@@ -1,0 +1,66 @@
+# NginxProxy configures data-plane NodePort exposure, CoreDNS resolution for external
+# F5 AI Guardrails SaaS, NGINX Plus JSON error logging, Syslog JSON access logging to
+# Logstash, and real-time OpenTelemetry tracing (1s export interval).
+# Note: COREDNS_CLUSTER_IP is automatically substituted by scripts/01-deploy-ngf.sh
+apiVersion: gateway.nginx.org/v1alpha2
+kind: NginxProxy
+metadata:
+  name: ngf-ai-proxy-config
+  namespace: nginx-gateway
+spec:
+  kubernetes:
+    deployment:
+      replicas: 2
+      pod:
+        topologySpreadConstraints:
+          - maxSkew: 1
+            topologyKey: kubernetes.io/hostname
+            whenUnsatisfiable: ScheduleAnyway
+            labelSelector:
+              matchLabels:
+                gateway.networking.k8s.io/gateway-name: ai-gateway
+    service:
+      type: NodePort
+      externalTrafficPolicy: Cluster
+      nodePorts:
+        - port: 30080
+          listenerPort: 80
+
+  # Required so NGINX Plus dynamically resolves ExternalName services (F5 AI Guardrails SaaS)
+  dnsResolver:
+    addresses:
+      - type: IPAddress
+        value: "${COREDNS_CLUSTER_IP}"
+    timeout: 5s
+    cacheTTL: 30s
+
+  logging:
+    # NGINX Plus feature: structured JSON error logs harvested by Filebeat -> Logstash
+    errorLevel: info
+    errorLogFormat: json
+    # Structured JSON access logs shipped directly over Syslog to Logstash
+    accessLog:
+      format: >-
+        {"timestamp":"$time_iso8601","request_id":"$request_id","client_ip":"$remote_addr",
+        "method":"$request_method","uri":"$uri","host":"$host","status":$status,
+        "ai_model_header":"$http_x_ai_model","upstream_pod":"$upstream_addr",
+        "upstream_status":"$upstream_status","request_time_s":$request_time,
+        "upstream_response_time_s":"$upstream_response_time","bytes_sent":$bytes_sent,
+        "user_agent":"$http_user_agent"}
+      destination:
+        type: syslog
+        syslog:
+          server: logstash.logging.svc.cluster.local:5140
+
+  telemetry:
+    serviceName: "ngf-ai-gateway"
+    exporter:
+      endpoint: "otel-collector.logging.svc.cluster.local:4317"
+      interval: 1s
+      batchSize: 512
+      batchCount: 4
+    spanAttributes:
+      - key: "deployment.environment"
+        value: "ngf-ai-reference-lab"
+      - key: "gateway.vendor"
+        value: "f5-nginx-gateway-fabric"

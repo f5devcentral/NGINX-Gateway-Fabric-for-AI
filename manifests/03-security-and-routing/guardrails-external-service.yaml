@@ -1,0 +1,17 @@
+# ExternalName Service representing the live F5 AI Guardrails SaaS endpoint.
+# Note: NGINX Plus resolves ${F5_GUARDRAILS_HOST} dynamically at runtime using the
+# dnsResolver configured in manifests/01-ngf/nginx-proxy.yaml.
+apiVersion: v1
+kind: Service
+metadata:
+  name: guardrails-api
+  namespace: ai-inference
+  labels:
+    app.kubernetes.io/part-of: ngf-ai-lab
+spec:
+  type: ExternalName
+  externalName: "${F5_GUARDRAILS_HOST}"
+  ports:
+    - name: https
+      port: 443
+      protocol: TCP

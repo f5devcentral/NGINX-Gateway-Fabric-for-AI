@@ -1,0 +1,173 @@
+# NVIDIA Dynamo Graph Deployment for Model 2: HuggingFaceTB/SmolLM2-360M-Instruct (CPU-Only)
+# Ultra-lightweight 360M parameter instruct model running 2 CPU worker replicas across nodes,
+# paired with its own NVIDIA Dynamo Endpoint Picker (EPP).
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: smollm2-360m-serving
+  namespace: ai-inference
+  labels:
+    app.kubernetes.io/part-of: ngf-ai-lab
+    ai.ngf.local/model-tier: ultra-light
+spec:
+  components:
+    # 1. NVIDIA Dynamo Endpoint Picker (EPP) exposing GAIE ext_proc gRPC on port 9002
+    - name: epp
+      type: epp
+      replicas: 1
+      podTemplate:
+        metadata:
+          labels:
+            app: smollm2-360m-epp
+            ai.ngf.local/component: dynamo-epp
+        spec:
+          containers:
+            - name: main
+              image: nvcr.io/nvidia/ai-dynamo/dynamo-epp:1.1.0
+              ports:
+                - name: grpc-ext-proc
+                  containerPort: 9002
+                  protocol: TCP
+                - name: metrics
+                  containerPort: 9090
+                  protocol: TCP
+              env:
+                - name: DYN_MODEL_NAME
+                  value: "HuggingFaceTB/SmolLM2-360M-Instruct"
+                - name: DYN_NAMESPACE
+                  value: "ai-inference"
+                - name: DYN_POOL_NAME
+                  value: "smollm2-360m-pool"
+                - name: DYN_GRPC_PORT
+                  value: "9002"
+                - name: DYN_KV_CACHE_WEIGHT
+                  value: "0.7"
+                - name: DYN_QUEUE_DEPTH_WEIGHT
+                  value: "0.3"
+              resources:
+                requests:
+                  cpu: "250m"
+                  memory: "256Mi"
+                limits:
+                  cpu: "1000m"
+                  memory: "512Mi"
+
+    # 2. CPU Inference Workers (2 replicas across worker nodes, zero GPUs required)
+    - name: worker
+      type: worker
+      replicas: 2
+      podTemplate:
+        metadata:
+          labels:
+            app: smollm2-360m-worker
+            nvidia.com/dynamo-graph-deployment-name: smollm2-360m-serving
+            ai.ngf.local/model: smollm2-360m
+        spec:
+          affinity:
+            podAntiAffinity:
+              preferredDuringSchedulingIgnoredDuringExecution:
+                - weight: 100
+                  podAffinityTerm:
+                    labelSelector:
+                      matchLabels:
+                        app: smollm2-360m-worker
+                    topologyKey: kubernetes.io/hostname
+          initContainers:
+            - name: fetch-gguf-model
+              image: curlimages/curl:8.10.1
+              command:
+                - sh
+                - -c
+                - |
+                  set -e
+                  if [ ! -f /models/smollm2-360m-instruct-q8_0.gguf ]; then
+                    echo "Downloading SmolLM2-360M-Instruct GGUF (~386 MB)..."
+                    curl -fL --retry 3 -o /models/smollm2-360m-instruct-q8_0.gguf \
+                      https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct-GGUF/resolve/main/smollm2-360m-instruct-q8_0.gguf
+                  fi
+              volumeMounts:
+                - name: model-cache
+                  mountPath: /models
+          containers:
+            - name: sidecar-frontend
+              image: nvcr.io/nvidia/ai-dynamo/dynamo-llama-cpp:1.1.0
+              args:
+                - "-m"
+                - "dynamo.frontend"
+                - "--router-mode"
+                - "direct"
+                - "--http-port"
+                - "8000"
+                - "--backend-url"
+                - "http://127.0.0.1:8081"
+              ports:
+                - name: http
+                  containerPort: 8000
+                  protocol: TCP
+              resources:
+                requests:
+                  cpu: "200m"
+                  memory: "256Mi"
+                limits:
+                  cpu: "500m"
+                  memory: "512Mi"
+
+            - name: llama-cpp-cpu
+              image: ghcr.io/ggml-org/llama.cpp:server
+              args:
+                - "-m"
+                - "/models/smollm2-360m-instruct-q8_0.gguf"
+                - "--alias"
+                - "HuggingFaceTB/SmolLM2-360M-Instruct"
+                - "--host"
+                - "0.0.0.0"
+                - "--port"
+                - "8081"
+                - "--ctx-size"
+                - "4096"
+                - "--parallel"
+                - "4"
+                - "--threads"
+                - "2"
+                - "--cache-reuse"
+                - "64"
+                - "--metrics"
+              volumeMounts:
+                - name: model-cache
+                  mountPath: /models
+              readinessProbe:
+                httpGet:
+                  path: /health
+                  port: 8081
+                initialDelaySeconds: 10
+                periodSeconds: 5
+              resources:
+                requests:
+                  cpu: "1000m"
+                  memory: "768Mi"
+                limits:
+                  cpu: "2500m"
+                  memory: "1536Mi"
+          volumes:
+            - name: model-cache
+              emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: smollm2-360m-epp
+  namespace: ai-inference
+  labels:
+    app: smollm2-360m-epp
+spec:
+  selector:
+    app: smollm2-360m-epp
+  ports:
+    - name: grpc-ext-proc
+      port: 9002
+      targetPort: 9002
+      protocol: TCP
+    - name: metrics
+      port: 9090
+      targetPort: 9090
+      protocol: TCP

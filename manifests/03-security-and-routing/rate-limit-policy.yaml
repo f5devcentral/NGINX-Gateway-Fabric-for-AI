@@ -1,0 +1,81 @@
+# NGINX Gateway Fabric RateLimitPolicy CRDs enforcing tiered, per-API-key rate limits.
+# Each policy attaches to its non-overlapping tier HTTPRoute (sandbox, retail, enterprise)
+# and keys the NGINX shared memory zone by "$http_x_api_key$arg_api_key".
+
+---
+# Tier 1: Strict Quota for Specific Sandbox API Key ('sandbox-trial' -> 6r/m, burst 2)
+apiVersion: gateway.nginx.org/v1alpha1
+kind: RateLimitPolicy
+metadata:
+  name: sandbox-apikey-ratelimit
+  namespace: ai-inference
+  labels:
+    app.kubernetes.io/part-of: ngf-ai-lab
+    ai.ngf.local/tier: sandbox
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: sandbox-ai-route
+  rateLimit:
+    logLevel: "warn"
+    rejectCode: 429
+    local:
+      rules:
+        - zoneSize: "10m"
+          key: "$http_x_api_key$arg_api_key"
+          rate: "6r/m"
+          burst: 2
+          noDelay: true
+
+---
+# Tier 2: Moderate Quota for Specific Retail Team API Key ('team-retail' -> 20r/m, burst 5)
+apiVersion: gateway.nginx.org/v1alpha1
+kind: RateLimitPolicy
+metadata:
+  name: retail-apikey-ratelimit
+  namespace: ai-inference
+  labels:
+    app.kubernetes.io/part-of: ngf-ai-lab
+    ai.ngf.local/tier: standard-retail
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: retail-ai-route
+  rateLimit:
+    logLevel: "warn"
+    rejectCode: 429
+    local:
+      rules:
+        - zoneSize: "10m"
+          key: "$http_x_api_key$arg_api_key"
+          rate: "20r/m"
+          burst: 5
+          noDelay: true
+
+---
+# Tier 3: Enterprise Per-API-Key Baseline ('team-finops', 'platform-admin', etc. -> 120r/m, burst 30)
+apiVersion: gateway.nginx.org/v1alpha1
+kind: RateLimitPolicy
+metadata:
+  name: enterprise-apikey-ratelimit
+  namespace: ai-inference
+  labels:
+    app.kubernetes.io/part-of: ngf-ai-lab
+    ai.ngf.local/tier: enterprise
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: enterprise-ai-route
+  rateLimit:
+    logLevel: "warn"
+    rejectCode: 429
+    local:
+      rules:
+        - zoneSize: "10m"
+          key: "$http_x_api_key$arg_api_key"
+          rate: "120r/m"
+          burst: 30
+          noDelay: true

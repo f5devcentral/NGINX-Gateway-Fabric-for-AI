@@ -1,0 +1,44 @@
+# Gateway API Inference Extension (GAIE v1) InferencePools
+# Connects NGINX Gateway Fabric HTTPRoutes to the two LLM pod pools while delegating
+# real-time pod selection (KV-cache overlap + active queue depth) to NVIDIA Dynamo EPP.
+apiVersion: inference.networking.k8s.io/v1
+kind: InferencePool
+metadata:
+  name: qwen-05b-pool
+  namespace: ai-inference
+  labels:
+    app.kubernetes.io/part-of: ngf-ai-lab
+spec:
+  selector:
+    matchLabels:
+      app: qwen-05b-worker
+  targetPorts:
+    - number: 8000
+  endpointPickerRef:
+    group: ""
+    kind: Service
+    name: qwen-05b-epp
+    port:
+      number: 9002
+    failureMode: FailOpen
+---
+apiVersion: inference.networking.k8s.io/v1
+kind: InferencePool
+metadata:
+  name: smollm2-360m-pool
+  namespace: ai-inference
+  labels:
+    app.kubernetes.io/part-of: ngf-ai-lab
+spec:
+  selector:
+    matchLabels:
+      app: smollm2-360m-worker
+  targetPorts:
+    - number: 8000
+  endpointPickerRef:
+    group: ""
+    kind: Service
+    name: smollm2-360m-epp
+    port:
+      number: 9002
+    failureMode: FailOpen

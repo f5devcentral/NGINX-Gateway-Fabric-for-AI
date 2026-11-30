@@ -1,0 +1,250 @@
+# HTTPRoutes exposing both CPU LLM InferencePools (qwen-05b-pool & smollm2-360m-pool)
+# behind NGINX Gateway Fabric.
+#
+# Architectural Note on NGF Policy Attachment:
+#   NGINX Gateway Fabric requires that any HTTPRoute targeted by a route-scoped policy
+#   (PayloadProcessor or RateLimitPolicy) must NOT share a hostname:port/path combination
+#   with another HTTPRoute. Therefore:
+#     1. Both models (Qwen2.5-0.5B & SmolLM2-360M) are consolidated as rules inside a
+#        single HTTPRoute per tier.
+#     2. Each API Key rate-limit tier uses a dedicated virtual hostname:
+#          - sandbox.${AI_GATEWAY_HOSTNAME} -> sandbox-ai-route    (6r/m, burst 2)
+#          - retail.${AI_GATEWAY_HOSTNAME}  -> retail-ai-route     (20r/m, burst 5)
+#          - ${AI_GATEWAY_HOSTNAME}         -> enterprise-ai-route (120r/m, burst 30)
+
+# ==============================================================================
+# TIER 1: Sandbox API Key Endpoint (sandbox.${AI_GATEWAY_HOSTNAME}) -> 6r/m, burst 2
+# ==============================================================================
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: sandbox-ai-route
+  namespace: ai-inference
+  labels:
+    app.kubernetes.io/part-of: ngf-ai-lab
+    ai.ngf.local/tier: sandbox
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: ai-gateway
+      namespace: nginx-gateway
+  hostnames:
+    - "sandbox.${AI_GATEWAY_HOSTNAME}"
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /v1
+          headers:
+            - name: X-AI-Model
+              value: smollm2
+      filters:
+        - type: ExtensionRef
+          extensionRef:
+            group: gateway.nginx.org
+            kind: AuthenticationFilter
+            name: sandbox-apikey-auth
+      timeouts:
+        request: 120s
+        backendRequest: 120s
+      backendRefs:
+        - group: inference.networking.k8s.io
+          kind: InferencePool
+          name: smollm2-360m-pool
+          port: 8000
+
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /v1
+      filters:
+        - type: ExtensionRef
+          extensionRef:
+            group: gateway.nginx.org
+            kind: AuthenticationFilter
+            name: sandbox-apikey-auth
+      timeouts:
+        request: 120s
+        backendRequest: 120s
+      backendRefs:
+        - group: inference.networking.k8s.io
+          kind: InferencePool
+          name: qwen-05b-pool
+          port: 8000
+
+---
+# ==============================================================================
+# TIER 2: Standard Retail API Key Endpoint (retail.${AI_GATEWAY_HOSTNAME}) -> 20r/m, burst 5
+# ==============================================================================
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: retail-ai-route
+  namespace: ai-inference
+  labels:
+    app.kubernetes.io/part-of: ngf-ai-lab
+    ai.ngf.local/tier: standard-retail
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: ai-gateway
+      namespace: nginx-gateway
+  hostnames:
+    - "retail.${AI_GATEWAY_HOSTNAME}"
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /v1
+          headers:
+            - name: X-AI-Model
+              value: smollm2
+      filters:
+        - type: ExtensionRef
+          extensionRef:
+            group: gateway.nginx.org
+            kind: AuthenticationFilter
+            name: retail-apikey-auth
+      timeouts:
+        request: 120s
+        backendRequest: 120s
+      backendRefs:
+        - group: inference.networking.k8s.io
+          kind: InferencePool
+          name: smollm2-360m-pool
+          port: 8000
+
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /v1
+      filters:
+        - type: ExtensionRef
+          extensionRef:
+            group: gateway.nginx.org
+            kind: AuthenticationFilter
+            name: retail-apikey-auth
+      timeouts:
+        request: 120s
+        backendRequest: 120s
+      backendRefs:
+        - group: inference.networking.k8s.io
+          kind: InferencePool
+          name: qwen-05b-pool
+          port: 8000
+
+---
+# ==============================================================================
+# TIER 3: Primary Enterprise Endpoint (${AI_GATEWAY_HOSTNAME}) -> 120r/m, burst 30
+# ==============================================================================
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: enterprise-ai-route
+  namespace: ai-inference
+  labels:
+    app.kubernetes.io/part-of: ngf-ai-lab
+    ai.ngf.local/tier: enterprise
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: ai-gateway
+      namespace: nginx-gateway
+  hostnames:
+    - "${AI_GATEWAY_HOSTNAME}"
+  rules:
+    # Rule 1: Standard OpenAI /v1/* path with explicit X-AI-Model: smollm2 header
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /v1
+          headers:
+            - name: X-AI-Model
+              value: smollm2
+      filters:
+        - type: ExtensionRef
+          extensionRef:
+            group: gateway.nginx.org
+            kind: AuthenticationFilter
+            name: ai-consumer-apikey-auth
+      timeouts:
+        request: 120s
+        backendRequest: 120s
+      backendRefs:
+        - group: inference.networking.k8s.io
+          kind: InferencePool
+          name: smollm2-360m-pool
+          port: 8000
+
+    # Rule 2: Dedicated /smollm2/v1/* path prefix rewritten to /v1/*
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /smollm2/v1
+      filters:
+        - type: ExtensionRef
+          extensionRef:
+            group: gateway.nginx.org
+            kind: AuthenticationFilter
+            name: ai-consumer-apikey-auth
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /v1
+      timeouts:
+        request: 120s
+        backendRequest: 120s
+      backendRefs:
+        - group: inference.networking.k8s.io
+          kind: InferencePool
+          name: smollm2-360m-pool
+          port: 8000
+
+    # Rule 3: Dedicated /qwen/v1/* path prefix rewritten to /v1/*
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /qwen/v1
+      filters:
+        - type: ExtensionRef
+          extensionRef:
+            group: gateway.nginx.org
+            kind: AuthenticationFilter
+            name: ai-consumer-apikey-auth
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /v1
+      timeouts:
+        request: 120s
+        backendRequest: 120s
+      backendRefs:
+        - group: inference.networking.k8s.io
+          kind: InferencePool
+          name: qwen-05b-pool
+          port: 8000
+
+    # Rule 4: Default OpenAI /v1/* path (routes to Qwen2.5-0.5B-Instruct)
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /v1
+      filters:
+        - type: ExtensionRef
+          extensionRef:
+            group: gateway.nginx.org
+            kind: AuthenticationFilter
+            name: ai-consumer-apikey-auth
+      timeouts:
+        request: 120s
+        backendRequest: 120s
+      backendRefs:
+        - group: inference.networking.k8s.io
+          kind: InferencePool
+          name: qwen-05b-pool
+          port: 8000

@@ -1,0 +1,56 @@
+# NGINX Gateway Fabric 2.9+ API Key Authentication Filters per SLA tier.
+# Validates client credentials supplied either in the 'X-API-Key' HTTP header
+# or in the 'api_key' URL query parameter before requests hit Guardrails or LLM pods.
+apiVersion: gateway.nginx.org/v1alpha1
+kind: AuthenticationFilter
+metadata:
+  name: sandbox-apikey-auth
+  namespace: ai-inference
+  labels:
+    app.kubernetes.io/part-of: ngf-ai-lab
+spec:
+  type: APIKey
+  apiKey:
+    secretRef:
+      name: sandbox-api-keys
+    sources:
+      - type: Header
+        name: X-API-Key
+      - type: Query
+        name: api_key
+---
+apiVersion: gateway.nginx.org/v1alpha1
+kind: AuthenticationFilter
+metadata:
+  name: retail-apikey-auth
+  namespace: ai-inference
+  labels:
+    app.kubernetes.io/part-of: ngf-ai-lab
+spec:
+  type: APIKey
+  apiKey:
+    secretRef:
+      name: retail-api-keys
+    sources:
+      - type: Header
+        name: X-API-Key
+      - type: Query
+        name: api_key
+---
+apiVersion: gateway.nginx.org/v1alpha1
+kind: AuthenticationFilter
+metadata:
+  name: ai-consumer-apikey-auth
+  namespace: ai-inference
+  labels:
+    app.kubernetes.io/part-of: ngf-ai-lab
+spec:
+  type: APIKey
+  apiKey:
+    secretRef:
+      name: api-keys
+    sources:
+      - type: Header
+        name: X-API-Key
+      - type: Query
+        name: api_key

@@ -1,0 +1,27 @@
+# Helm values for NGINX Gateway Fabric 2.9+ with NGINX Plus
+# Chart: oci://ghcr.io/nginx/charts/nginx-gateway-fabric
+nginxGateway:
+  replicaCount: 1
+  # Enable Kubernetes Gateway API Inference Extension (InferencePool support)
+  gwAPIInferenceExtension:
+    enable: true
+  # Enable PayloadProcessor CRD for F5 AI Guardrails integration
+  payloadProcessor:
+    enable: true
+  config:
+    logging:
+      level: info
+
+nginx:
+  # Use NGINX Plus as the data plane (enables native JSON error logs, live metrics, dynamic DNS/TLS)
+  plus: true
+  image:
+    repository: private-registry.nginx.com/nginx-gateway-fabric/nginx-plus
+    pullPolicy: IfNotPresent
+  imagePullSecret: nginx-plus-registry-secret
+  usage:
+    secretName: nplus-license
+
+metrics:
+  enable: true
+  port: 9113

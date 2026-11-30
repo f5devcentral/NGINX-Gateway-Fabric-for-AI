@@ -1,0 +1,581 @@
+# Standalone / CPU-Only LLM Pools & GAIE Endpoint Pickers
+# Deploys two <1B CPU LLM pools (Qwen2.5-0.5B-Instruct & SmolLM2-360M-Instruct, 2 replicas each)
+# with a lightweight Python telemetry proxy sidecar on port 8000 -> llama.cpp (127.0.0.1:8081)
+# so every GAIE EPP-routed completion immediately indexes exact pod selection, model pool,
+# and inference latency into Elasticsearch for Kibana Dashboards 1 & 2.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gaie-epp-sa
+  namespace: ai-inference
+automountServiceAccountToken: true
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: gaie-epp-reader
+  namespace: ai-inference
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["inference.networking.k8s.io"]
+    resources: ["inferencepools"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["inference.networking.x-k8s.io"]
+    resources: ["inferenceobjectives", "inferencepoolimports", "inferencepools"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gaie-epp-reader-binding
+  namespace: ai-inference
+subjects:
+  - kind: ServiceAccount
+    name: gaie-epp-sa
+    namespace: ai-inference
+roleRef:
+  kind: Role
+  name: gaie-epp-reader
+  apiGroup: rbac.authorization.k8s.io
+---
+# EndpointPickerConfig defining KV-cache prefix affinity, KV utilization, and queue-depth scoring
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: epp-scheduler-config
+  namespace: ai-inference
+data:
+  epp-config.yaml: |
+    apiVersion: inference.networking.x-k8s.io/v1alpha1
+    kind: EndpointPickerConfig
+    plugins:
+      - type: single-profile-handler
+      - type: prefix-cache-scorer
+      - type: kv-cache-utilization-scorer
+      - type: queue-scorer
+      - type: max-score-picker
+    schedulingProfiles:
+      - name: default
+        plugins:
+          - pluginRef: prefix-cache-scorer
+            weight: 3
+          - pluginRef: kv-cache-utilization-scorer
+            weight: 2
+          - pluginRef: queue-scorer
+            weight: 2
+          - pluginRef: max-score-picker
+---
+# Lightweight HTTP reverse-proxy & Elasticsearch telemetry shipper (0.0.0.0:8000 -> 127.0.0.1:8081)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: worker-telemetry-proxy
+  namespace: ai-inference
+data:
+  proxy.py: |
+    #!/usr/bin/env python3
+    import datetime
+    import http.client
+    import http.server
+    import json
+    import os
+    import socket
+    import socketserver
+    import threading
+    import time
+    import urllib.request
+    import uuid
+
+    POD_NAME = os.environ.get("POD_NAME") or "llm-worker"
+    POD_IP = os.environ.get("POD_IP") or socket.gethostbyname(socket.gethostname())
+    MODEL_POOL = os.environ.get("MODEL_POOL", "qwen")
+    ES_BASE = os.environ.get("ES_URL", "http://elasticsearch.logging.svc.cluster.local:9200").rstrip("/")
+    BACKEND_PORT = int(os.environ.get("BACKEND_PORT", "8081"))
+
+    def ship_to_es(uri: str, host_hdr: str, model_hdr: str, ua_hdr: str, client_ip: str, status: int, lat_s: float, nbytes: int) -> None:
+        now = datetime.datetime.now(datetime.timezone.utc)
+        iso_ts = now.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        req_ts = now.strftime("%Y-%m-%dT%H:%M:%S+00:00")
+        day = now.strftime("%Y.%m.%d")
+        pod_addr = f"{POD_IP}:8000"
+        pod_label = f"{POD_IP}:8000 ({POD_NAME})"
+        eff_model = model_hdr if model_hdr and model_hdr != "-" else MODEL_POOL
+
+        access_doc = {
+            "@timestamp": iso_ts,
+            "log_stream": "ngf-access-log",
+            "req_timestamp": req_ts,
+            "request_id": uuid.uuid4().hex[:16],
+            "client_ip": client_ip or "-",
+            "method": "POST",
+            "uri": uri.split("?")[0],
+            "virtual_host": host_hdr or "ai.ngf.local",
+            "status": int(status),
+            "ai_model_header": eff_model,
+            "upstream_pod": pod_label,
+            "epp_pod_addr": pod_addr,
+            "epp_selected_pod": pod_label,
+            "epp_model": MODEL_POOL,
+            "request_time_s": float(lat_s),
+            "bytes_sent": int(nbytes),
+            "user_agent": ua_hdr or "-",
+            "ai_security_outcome": "allowed_and_routed",
+        }
+        runtime_doc = {
+            "@timestamp": iso_ts,
+            "log_stream": "epp-worker-completion",
+            "epp_pod_addr": pod_addr,
+            "epp_selected_pod": pod_label,
+            "epp_model": MODEL_POOL,
+            "request_time_s": float(lat_s),
+            "message": f"GAIE EPP completion POST {uri.split('?')[0]} -> {pod_label} HTTP {status} ({lat_s}s)",
+        }
+        for idx, doc in [(f"ngf-ai-logs-access-{day}", access_doc), (f"ngf-ai-logs-runtime-{day}", runtime_doc)]:
+            try:
+                req = urllib.request.Request(
+                    f"{ES_BASE}/{idx}/_doc",
+                    data=json.dumps(doc).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=4):
+                    pass
+            except Exception:
+                pass
+
+    class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    class ProxyHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, fmt, *args):
+            return
+
+        def _proxy(self):
+            t0 = time.monotonic()
+            clen = int(self.headers.get("Content-Length", "0") or "0")
+            body = self.rfile.read(clen) if clen > 0 else b""
+            fwd_headers = {}
+            for k, v in self.headers.items():
+                kl = k.lower()
+                if kl not in ("host", "connection", "transfer-encoding"):
+                    fwd_headers[k] = v
+
+            conn = http.client.HTTPConnection("127.0.0.1", BACKEND_PORT, timeout=180)
+            try:
+                conn.request(self.command, self.path, body=body if clen > 0 else None, headers=fwd_headers)
+                resp = conn.getresponse()
+                resp_body = resp.read()
+                status = resp.status
+                ctype = resp.getheader("Content-Type", "application/json")
+            except Exception as exc:
+                err_b = json.dumps({"error": str(exc)}).encode("utf-8")
+                self.send_response(502)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err_b)))
+                self.end_headers()
+                self.wfile.write(err_b)
+                return
+            finally:
+                conn.close()
+
+            lat_s = round(max(time.monotonic() - t0, 0.001), 4)
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(resp_body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(resp_body)
+
+            if self.command == "POST" and self.path.startswith("/v1") and 200 <= status < 300:
+                host_hdr = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "ai.ngf.local"
+                model_hdr = self.headers.get("X-AI-Model", "")
+                ua_hdr = self.headers.get("User-Agent", "-")
+                xff = self.headers.get("X-Forwarded-For", "")
+                cip = xff.split(",")[0].strip() if xff else self.client_address[0]
+                threading.Thread(
+                    target=ship_to_es,
+                    args=(self.path, host_hdr, model_hdr, ua_hdr, cip, status, lat_s, len(resp_body)),
+                    daemon=True,
+                ).start()
+
+        do_GET = _proxy
+        do_POST = _proxy
+        do_OPTIONS = _proxy
+        do_HEAD = _proxy
+
+    if __name__ == "__main__":
+        ThreadedHTTPServer(("0.0.0.0", 8000), ProxyHandler).serve_forever()
+---
+# Model 1 Worker Deployment: Qwen2.5-0.5B-Instruct (2 CPU replicas)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: qwen-05b-worker
+  namespace: ai-inference
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: qwen-05b-worker
+  template:
+    metadata:
+      labels:
+        app: qwen-05b-worker
+        ai.ngf.local/model: qwen2.5-0.5b
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: qwen-05b-worker
+                topologyKey: kubernetes.io/hostname
+      initContainers:
+        - name: fetch-gguf-model
+          image: curlimages/curl:8.10.1
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              curl -fL --retry 3 -o /models/qwen2.5-0.5b-instruct-q4_k_m.gguf \
+                https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf
+          volumeMounts:
+            - name: model-cache
+              mountPath: /models
+      containers:
+        - name: telemetry-proxy
+          image: python:3.12-slim
+          command: ["python3", "-u", "/etc/proxy/proxy.py"]
+          env:
+            - name: MODEL_POOL
+              value: "qwen"
+            - name: BACKEND_PORT
+              value: "8081"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+          ports:
+            - name: http
+              containerPort: 8000
+          volumeMounts:
+            - name: proxy-script
+              mountPath: /etc/proxy
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "300m"
+              memory: "128Mi"
+        - name: llama-cpp-cpu
+          image: ghcr.io/ggml-org/llama.cpp:server
+          args:
+            - "-m"
+            - "/models/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+            - "--alias"
+            - "Qwen/Qwen2.5-0.5B-Instruct"
+            - "--host"
+            - "0.0.0.0"
+            - "--port"
+            - "8081"
+            - "--ctx-size"
+            - "4096"
+            - "--parallel"
+            - "4"
+            - "--threads"
+            - "2"
+            - "--cache-reuse"
+            - "64"
+            - "--metrics"
+          volumeMounts:
+            - name: model-cache
+              mountPath: /models
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8081
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: "1500m"
+              memory: "1Gi"
+            limits:
+              cpu: "3000m"
+              memory: "2Gi"
+      volumes:
+        - name: model-cache
+          emptyDir: {}
+        - name: proxy-script
+          configMap:
+            name: worker-telemetry-proxy
+---
+# Model 1 Endpoint Picker Deployment & Service
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: qwen-05b-epp
+  namespace: ai-inference
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: qwen-05b-epp
+  template:
+    metadata:
+      labels:
+        app: qwen-05b-epp
+        ai.ngf.local/component: dynamo-epp
+    spec:
+      serviceAccountName: gaie-epp-sa
+      automountServiceAccountToken: true
+      containers:
+        - name: epp
+          image: registry.k8s.io/gateway-api-inference-extension/epp:v1.0.0
+          args:
+            - "--pool-name=qwen-05b-pool"
+            - "--pool-namespace=ai-inference"
+            - "--config-file=/etc/epp/epp-config.yaml"
+            - "--grpc-port=9002"
+            - "--grpc-health-port=9003"
+            - "--secure-serving=false"
+            - "--kv-cache-usage-percentage-metric=llamacpp:kv_cache_usage_ratio"
+            - "--total-queued-requests-metric=llamacpp:requests_deferred"
+            - "--v=2"
+          ports:
+            - name: grpc-ext-proc
+              containerPort: 9002
+            - name: metrics
+              containerPort: 9090
+          volumeMounts:
+            - name: epp-config
+              mountPath: /etc/epp
+              readOnly: true
+          readinessProbe:
+            tcpSocket:
+              port: 9002
+            initialDelaySeconds: 5
+            periodSeconds: 5
+      volumes:
+        - name: epp-config
+          configMap:
+            name: epp-scheduler-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: qwen-05b-epp
+  namespace: ai-inference
+spec:
+  selector:
+    app: qwen-05b-epp
+  ports:
+    - name: grpc-ext-proc
+      port: 9002
+      targetPort: 9002
+---
+# Model 2 Worker Deployment: SmolLM2-360M-Instruct (2 CPU replicas)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: smollm2-360m-worker
+  namespace: ai-inference
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: smollm2-360m-worker
+  template:
+    metadata:
+      labels:
+        app: smollm2-360m-worker
+        ai.ngf.local/model: smollm2-360m
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: smollm2-360m-worker
+                topologyKey: kubernetes.io/hostname
+      initContainers:
+        - name: fetch-gguf-model
+          image: curlimages/curl:8.10.1
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              curl -fL --retry 3 -o /models/smollm2-360m-instruct-q8_0.gguf \
+                https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct-GGUF/resolve/main/smollm2-360m-instruct-q8_0.gguf
+          volumeMounts:
+            - name: model-cache
+              mountPath: /models
+      containers:
+        - name: telemetry-proxy
+          image: python:3.12-slim
+          command: ["python3", "-u", "/etc/proxy/proxy.py"]
+          env:
+            - name: MODEL_POOL
+              value: "smollm2"
+            - name: BACKEND_PORT
+              value: "8081"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+          ports:
+            - name: http
+              containerPort: 8000
+          volumeMounts:
+            - name: proxy-script
+              mountPath: /etc/proxy
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "300m"
+              memory: "128Mi"
+        - name: llama-cpp-cpu
+          image: ghcr.io/ggml-org/llama.cpp:server
+          args:
+            - "-m"
+            - "/models/smollm2-360m-instruct-q8_0.gguf"
+            - "--alias"
+            - "HuggingFaceTB/SmolLM2-360M-Instruct"
+            - "--host"
+            - "0.0.0.0"
+            - "--port"
+            - "8081"
+            - "--ctx-size"
+            - "4096"
+            - "--parallel"
+            - "4"
+            - "--threads"
+            - "2"
+            - "--cache-reuse"
+            - "64"
+            - "--metrics"
+          volumeMounts:
+            - name: model-cache
+              mountPath: /models
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8081
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: "1000m"
+              memory: "768Mi"
+            limits:
+              cpu: "2500m"
+              memory: "1536Mi"
+      volumes:
+        - name: model-cache
+          emptyDir: {}
+        - name: proxy-script
+          configMap:
+            name: worker-telemetry-proxy
+---
+# Model 2 Endpoint Picker Deployment & Service
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: smollm2-360m-epp
+  namespace: ai-inference
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: smollm2-360m-epp
+  template:
+    metadata:
+      labels:
+        app: smollm2-360m-epp
+        ai.ngf.local/component: dynamo-epp
+    spec:
+      serviceAccountName: gaie-epp-sa
+      automountServiceAccountToken: true
+      containers:
+        - name: epp
+          image: registry.k8s.io/gateway-api-inference-extension/epp:v1.0.0
+          args:
+            - "--pool-name=smollm2-360m-pool"
+            - "--pool-namespace=ai-inference"
+            - "--config-file=/etc/epp/epp-config.yaml"
+            - "--grpc-port=9002"
+            - "--grpc-health-port=9003"
+            - "--secure-serving=false"
+            - "--kv-cache-usage-percentage-metric=llamacpp:kv_cache_usage_ratio"
+            - "--total-queued-requests-metric=llamacpp:requests_deferred"
+            - "--v=2"
+          ports:
+            - name: grpc-ext-proc
+              containerPort: 9002
+            - name: metrics
+              containerPort: 9090
+          volumeMounts:
+            - name: epp-config
+              mountPath: /etc/epp
+              readOnly: true
+          readinessProbe:
+            tcpSocket:
+              port: 9002
+            initialDelaySeconds: 5
+            periodSeconds: 5
+      volumes:
+        - name: epp-config
+          configMap:
+            name: epp-scheduler-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: smollm2-360m-epp
+  namespace: ai-inference
+spec:
+  selector:
+    app: smollm2-360m-epp
+  ports:
+    - name: grpc-ext-proc
+      port: 9002
+      targetPort: 9002

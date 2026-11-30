@@ -1,0 +1,55 @@
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: ai-gateway
+  namespace: nginx-gateway
+  labels:
+    app.kubernetes.io/part-of: ngf-ai-lab
+spec:
+  gatewayClassName: nginx
+  infrastructure:
+    parametersRef:
+      group: gateway.nginx.org
+      kind: NginxProxy
+      name: ngf-ai-proxy-config
+  listeners:
+    - name: http
+      port: 80
+      protocol: HTTP
+      allowedRoutes:
+        namespaces:
+          from: All
+---
+# Tune client request body limits and keep-alive timeouts for large LLM context windows
+apiVersion: gateway.nginx.org/v1alpha1
+kind: ClientSettingsPolicy
+metadata:
+  name: ai-gateway-client-settings
+  namespace: nginx-gateway
+spec:
+  targetRef:
+    group: gateway.networking.k8s.io
+    kind: Gateway
+    name: ai-gateway
+  body:
+    maxSize: "10m"
+    timeout: "120s"
+  keepAlive:
+    requests: 1000
+    time: "1h"
+    timeout:
+      server: "75s"
+---
+# Disable upstream response buffering so Server-Sent Events (SSE) token streams flow immediately
+apiVersion: gateway.nginx.org/v1alpha1
+kind: ProxySettingsPolicy
+metadata:
+  name: ai-gateway-proxy-settings
+  namespace: nginx-gateway
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: ai-gateway
+  buffering:
+    disable: true

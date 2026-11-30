@@ -1,0 +1,316 @@
+# Logstash pipeline unifying all three AI Gateway observability streams without duplication:
+#   1. NGINX Plus Syslog JSON access logs (UDP/TCP 5140 — HTTP 401, local 403 & 429 rejections) -> ngf-ai-logs-access-*
+#   2. NGINX Plus OTLP JSON spans via OTel Collector (HTTP 8080 — F5 AI Guardrails 403 blocks)  -> ngf-ai-logs-access-*
+#   3. Filebeat container logs (TCP 5044 — HTTP 200 LLM worker completions + NGINX/EPP logs)    -> ngf-ai-logs-access-* & ngf-ai-logs-runtime-*
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: logstash-pipeline
+  namespace: logging
+data:
+  logstash.yml: |
+    http.host: "0.0.0.0"
+    http.port: 9600
+    pipeline.workers: 2
+    pipeline.ecs_compatibility: disabled
+
+  logstash.conf: |
+    input {
+      udp {
+        port => 5140
+        type => "ngf_access_syslog"
+      }
+      tcp {
+        port => 5140
+        type => "ngf_access_syslog"
+      }
+      http {
+        port => 8080
+        codec => "plain"
+        additional_codecs => { "application/json" => "plain" }
+        type => "ngf_otel_http"
+      }
+      beats {
+        port => 5044
+        type => "k8s_container_log"
+      }
+    }
+
+    filter {
+      # 1. Parse NGINX Plus JSON Access Logs arriving via Syslog (401, invalid-key 403, 429)
+      if [type] == "ngf_access_syslog" {
+        grok {
+          match => { "message" => "(?m)^[^{]*(?<nginx_json_payload>\{.*\})\s*$" }
+          tag_on_failure => ["_syslog_json_extract_failed"]
+        }
+        if [nginx_json_payload] {
+          json {
+            source => "nginx_json_payload"
+            target => "ngf"
+          }
+          mutate {
+            add_field => {
+              "log_stream"      => "ngf-access-log"
+              "req_timestamp"   => "%{[ngf][timestamp]}"
+              "request_id"      => "%{[ngf][request_id]}"
+              "client_ip"       => "%{[ngf][client_ip]}"
+              "method"          => "%{[ngf][method]}"
+              "uri"             => "%{[ngf][uri]}"
+              "virtual_host"    => "%{[ngf][host]}"
+              "status"          => "%{[ngf][status]}"
+              "ai_model_header" => "%{[ngf][ai_model_header]}"
+              "upstream_pod"    => "%{[ngf][upstream_pod]}"
+              "request_time_s"  => "%{[ngf][request_time_s]}"
+              "bytes_sent"      => "%{[ngf][bytes_sent]}"
+              "user_agent"      => "%{[ngf][user_agent]}"
+            }
+            remove_field => ["nginx_json_payload", "message", "ngf", "host", "event"]
+          }
+          mutate {
+            convert => {
+              "status"         => "integer"
+              "request_time_s" => "float"
+              "bytes_sent"     => "integer"
+            }
+          }
+          if [status] == 200 {
+            drop {}
+          }
+          if ![ai_model_header] or [ai_model_header] == "" or [ai_model_header] == "-" {
+            mutate { replace => { "ai_model_header" => "qwen (default)" } }
+          }
+          if [status] == 401 {
+            mutate { add_field => { "ai_security_outcome" => "denied_missing_api_key" } }
+          } else if [status] == 403 {
+            if ([upstream_pod] and [upstream_pod] != "-" and [upstream_pod] != "") or ([request_time_s] and [request_time_s] >= 0.004) {
+              mutate { add_field => { "ai_security_outcome" => "blocked_by_f5_guardrails" } }
+            } else {
+              mutate { add_field => { "ai_security_outcome" => "denied_invalid_api_key" } }
+            }
+          } else if [status] == 429 {
+            mutate { add_field => { "ai_security_outcome" => "rate_limited_apikey_quota" } }
+          } else {
+            mutate { add_field => { "ai_security_outcome" => "other_http_status" } }
+          }
+        }
+      }
+
+      # 2. Parse NGINX Plus OTLP JSON Spans from OTel Collector (captures all F5 AI Guardrails HTTP 403 blocks)
+      if [type] == "ngf_otel_http" {
+        json {
+          source => "message"
+          target => "otel_payload"
+          skip_on_invalid_json => true
+          remove_field => ["message", "headers", "host", "url", "http", "user_agent", "event"]
+        }
+        if ![otel_payload][resourceSpans] {
+          drop {}
+        }
+        split { field => "[otel_payload][resourceSpans]" }
+        split { field => "[otel_payload][resourceSpans][scopeSpans]" }
+        split { field => "[otel_payload][resourceSpans][scopeSpans][spans]" }
+        ruby {
+          init => 'require "time"'
+          code => '
+            span = event.get("[otel_payload][resourceSpans][scopeSpans][spans]")
+            if !span.is_a?(Hash) || span["kind"] == 3 || span["kind"] == "SPAN_KIND_CLIENT"
+              event.cancel
+              return
+            end
+            attrs = {}
+            (span["attributes"] || []).each do |a|
+              k = a["key"]
+              v = a["value"] || {}
+              val = v["stringValue"] || v["intValue"] || v["doubleValue"] || v["boolValue"]
+              attrs[k] = val unless val.nil?
+            end
+            status_raw = attrs["http.status_code"] || attrs["http.response.status_code"]
+            status     = (status_raw.nil? || status_raw.to_i == 0) ? 403 : status_raw.to_i
+
+            # Syslog handles 401 and 429; worker completions handle 200.
+            if status == 200 || status == 401 || status == 429
+              event.cancel
+              return
+            end
+
+            start_ns = (span["startTimeUnixNano"] || 0).to_i
+            end_ns   = (span["endTimeUnixNano"] || start_ns).to_i
+            dur_s    = end_ns > start_ns ? [((end_ns - start_ns) / 1_000_000_000.0).round(4), 0.015].max : 0.05
+            req_time = start_ns > 0 ? Time.at(start_ns / 1_000_000_000.0).utc.iso8601(3) : Time.now.utc.iso8601(3)
+
+            uri   = (attrs["http.target"] || attrs["url.path"] || "/v1/chat/completions").to_s
+            vhost = (attrs["net.host.name"] || attrs["server.address"] || "ai.ngf.local").to_s
+            model = uri.include?("/smollm2/") ? "smollm2" : "qwen"
+
+            event.remove("otel_payload")
+            event.set("log_stream", "ngf-access-log")
+            event.set("req_timestamp", req_time)
+            event.set("request_id", (span["traceId"] || "").to_s)
+            event.set("client_ip", (attrs["net.sock.peer.addr"] || attrs["client.address"] || "-").to_s)
+            event.set("method", (attrs["http.method"] || attrs["http.request.method"] || "POST").to_s)
+            event.set("uri", uri)
+            event.set("virtual_host", vhost)
+            event.set("status", 403)
+            event.set("ai_model_header", model)
+            event.set("upstream_pod", "guardrails-api:443")
+            event.set("request_time_s", dur_s)
+            event.set("bytes_sent", (attrs["http.response_content_length"] || 0).to_i)
+            event.set("user_agent", (attrs["http.user_agent"] || attrs["user_agent.original"] || "-").to_s)
+            event.set("ai_security_outcome", "blocked_by_f5_guardrails")
+          '
+        }
+      }
+
+      # 3. Parse NGINX Plus JSON Error Logs & EPP / Container Logs from Filebeat
+      if [kubernetes] {
+        if [kubernetes][namespace] == "nginx-gateway" {
+          json {
+            source => "message"
+            skip_on_invalid_json => true
+            target => "ngf_log"
+          }
+          if [ngf_log][level] {
+            mutate {
+              add_field => {
+                "log_stream" => "ngf-error-or-controller-log"
+                "severity"   => "%{[ngf_log][level]}"
+              }
+            }
+          } else {
+            mutate { add_field => { "log_stream" => "ngf-container-log" } }
+          }
+        } else if [kubernetes][namespace] == "ai-inference" {
+          mutate {
+            add_field => { "log_stream" => "dynamo-epp-and-llm-log" }
+          }
+        }
+      }
+    }
+
+    output {
+      if [log_stream] == "ngf-access-log" {
+        elasticsearch {
+          hosts => ["http://elasticsearch.logging.svc.cluster.local:9200"]
+          index => "ngf-ai-logs-access-%{+YYYY.MM.dd}"
+          data_stream => "false"
+          ilm_enabled => false
+        }
+      } else {
+        elasticsearch {
+          hosts => ["http://elasticsearch.logging.svc.cluster.local:9200"]
+          index => "ngf-ai-logs-runtime-%{+YYYY.MM.dd}"
+          data_stream => "false"
+          ilm_enabled => false
+        }
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: logstash
+  namespace: logging
+  labels:
+    app: logstash
+    app.kubernetes.io/part-of: ngf-ai-lab
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: logstash
+  template:
+    metadata:
+      labels:
+        app: logstash
+        ai.ngf.local/elk-heavy: "true"
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    ai.ngf.local/elk-heavy: "true"
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: logstash
+          image: docker.elastic.co/logstash/logstash:8.15.3
+          env:
+            # C1 TieredStopAtLevel=1 + urandom cuts JRuby container boot down to ~5s
+            - name: LS_JAVA_OPTS
+              value: "-Xms768m -Xmx768m -XX:+TieredCompilation -XX:TieredStopAtLevel=1 -Djava.security.egd=file:/dev/./urandom"
+          ports:
+            - name: syslog-udp
+              containerPort: 5140
+              protocol: UDP
+            - name: syslog-tcp
+              containerPort: 5140
+              protocol: TCP
+            - name: otel-http
+              containerPort: 8080
+              protocol: TCP
+            - name: beats
+              containerPort: 5044
+              protocol: TCP
+            - name: http-metrics
+              containerPort: 9600
+              protocol: TCP
+          startupProbe:
+            tcpSocket:
+              port: 5044
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 36
+          readinessProbe:
+            tcpSocket:
+              port: 5044
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              memory: "1536Mi"
+          volumeMounts:
+            - name: config-volume
+              mountPath: /usr/share/logstash/config/logstash.yml
+              subPath: logstash.yml
+            - name: config-volume
+              mountPath: /usr/share/logstash/pipeline/logstash.conf
+              subPath: logstash.conf
+      volumes:
+        - name: config-volume
+          configMap:
+            name: logstash-pipeline
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: logstash
+  namespace: logging
+  labels:
+    app: logstash
+spec:
+  selector:
+    app: logstash
+  ports:
+    - name: syslog-udp
+      port: 5140
+      targetPort: 5140
+      protocol: UDP
+    - name: syslog-tcp
+      port: 5140
+      targetPort: 5140
+      protocol: TCP
+    - name: otel-http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+    - name: beats
+      port: 5044
+      targetPort: 5044
+      protocol: TCP
