@@ -11,6 +11,9 @@
 A complete, portable, GPU-free Kubernetes reference architecture showcasing **F5 NGINX Gateway Fabric (NGF) 2.9+ with NGINX Plus** as an enterprise **Zero-Trust AI Inference Gateway**.
 
 > **Runs Anywhere (Standard Kubernetes + Linux Client VM):** Zero cloud-provider, GPU, or LoadBalancer lock-in. Deploy end-to-end on any **Kubernetes `1.35+` cluster** (`1` control plane node + `3` CPU worker nodes) matching the [documented sizing](./docs/00-architecture-and-sizing.md) from a **Linux client VM**.
+>
+
+If you need examples of individual NGINX Gateway Fabric use cases, check the [NGINX Gateway Fabric Lab](https://github.com/f5devcentral/NGINX-Gateway-Fabric-Lab)
 
 ---
 
